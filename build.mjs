@@ -1,17 +1,17 @@
 /**
  * Build: TS source -> deployable package.
  *
- * Two artifacts:
+ * Three artifacts:
  *  - lib/index.js  — host entry, loaded by the dsh Node process (ESM, bundled)
  *  - lib/client.js — browser bundle in ModuleLoader.load format (CJS, react external)
+ *  - lib/import-kimi.js — offline importer
  *
  * Everything is bundled so the plugin is self-contained at runtime.
  *
  * `@deepseek-ai/*` 只在**构建期**需要（打包解析）。解析顺序：
- *   1. 本地 `node_modules/`（`npm install` 装的，或 `npm run link` 建的 junction 镜像）；
- *   2. 回退到 **DSH 自己的安装位置**里的那份 —— 本插件只有装了 dsh 才有意义，
- *      那里必然有一份。这一条让 git 安装时的 `prepare` 在任意平台上都能构建，
- *      不再依赖 PowerShell、也不再要求 Windows。
+ *   1. 构建时使用 devDependencies 提供的消息构造函数和配置 schema；
+ *   2. 老的开发环境仍可从 DSH profile 的依赖目录解析。
+ *  新版 profile 不再镜像内置包，发布前从锁定的依赖独立构建。
  */
 import { build, context } from 'esbuild';
 import { cpSync, existsSync, readFileSync } from 'node:fs';
@@ -65,7 +65,7 @@ const hostOptions = {
   target: 'node22',
   nodePaths,
   outfile: 'lib/index.js',
-  sourcemap: true,
+  sourcemap: false,
   logLevel: 'info',
 };
 
@@ -92,7 +92,7 @@ const clientOptions = {
   footer: {
     js: ['    return module.exports;', '  }', '});'].join('\n'),
   },
-  sourcemap: true,
+  sourcemap: false,
   logLevel: 'info',
 };
 

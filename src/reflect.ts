@@ -13,7 +13,7 @@
  * 触发条件刻意保守：反思本身要花 token，而且它写下的东西会长期影响后续每一轮。
  * 宁可少记，不可乱记。
  */
-import { createUserMessage, type MessageSource } from '@deepseek-ai/dsh-llm';
+import { createUserMessage, type MessageSource } from '@deepseek-ai/dsh-llm/message';
 
 import { PLUGIN_ID, PLUGIN_SOURCE_KIND } from './inject.js';
 import {

@@ -37,6 +37,7 @@ import {
 } from './compacts.js';
 import { localDate } from './markdown.js';
 import { readTurns, type TurnRecord } from './turns.js';
+import { isChatPreset } from './workspaces.js';
 import { join } from 'node:path';
 import { spaceDir } from './paths.js';
 
@@ -211,7 +212,7 @@ export async function runDream(deps: DreamRunDeps, pending: readonly string[]): 
       const turns = readTurns(deps.home, session);
       const last = turns.at(-1);
       if (deps.resolveSession) target = deps.resolveSession(session, turns);
-      else if (last?.space === 'chat' || last?.agentPreset === 'chat') target = { kind: 'chat', dir: spaceDir(deps.home, 'chat'), projectName: null };
+      else if (last?.space === 'chat' || isChatPreset(last?.agentPreset)) target = { kind: 'chat', dir: spaceDir(deps.home, 'chat'), projectName: null };
       else throw new Error('缺少可靠的项目归属解析，拒绝猜测目标库');
       if (target.kind === 'project' && !target.projectName) throw new Error('项目记忆缺少目标项目');
       targets.set(target.dir, target);

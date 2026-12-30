@@ -183,19 +183,23 @@ export function dedupeTurns(records: readonly TurnRecord[]): TurnRecord[] {
 
 /** 追加一轮。写入失败返回 false（调用方只记日志，不该打断 agent loop）。 */
 export function appendTurn(home: string, rec: TurnRecord): boolean {
+  return appendNewTurn(home, rec) !== 'failed';
+}
+
+function appendNewTurn(home: string, rec: TurnRecord): 'saved' | 'duplicate' | 'failed' {
   const abs = turnsFile(home, rec.session);
   try {
     // **写入口也判重**：同一轮已经有记录就不再写。
     // 光靠主键 `(session, at)` 挡不住 —— 两条路径的 `at` 不是同一个时刻（见 `dedupeTurns`）。
     if (rec.turn !== null && existsSync(abs)) {
       const seen = readTurnFile(abs).some((t) => t.turn === rec.turn);
-      if (seen) return true; // 当成功处理：内容已在库里，调用方不必知道细节
+      if (seen) return 'duplicate';
     }
     mkdirSync(dirname(abs), { recursive: true });
     appendFileSync(abs, `${JSON.stringify(rec)}\n`, 'utf8');
-    return true;
+    return 'saved';
   } catch {
-    return false;
+    return 'failed';
   }
 }
 
@@ -252,6 +256,7 @@ export function turnFiles(home: string): string[] {
 
 export interface TurnCaptureInput {
   enabled: boolean;
+  onSaved?: (record: TurnRecord) => void;
   /** dsh home —— 素材落在 `<home>/.dsh-mem/raw/turns/`，**中立位置，不按空间分**。 */
   home: string;
   presetOf?: (agent: unknown) => string | null;
@@ -297,8 +302,15 @@ export function installTurnCapture(ctx: TurnCaptureCtx, input: TurnCaptureInput)
       const rec = collectTurn(events, { session: sid, cwd, space, home: input.home });
       if (rec === null) return;
       if (preset) rec.agentPreset = preset;
-      if (!appendTurn(input.home, rec)) {
+      const result = appendNewTurn(input.home, rec);
+      if (result === 'failed') {
         ctx.logger.warn('dsh-mem: 原始轮次写入失败（不影响本轮）');
+      } else if (result === 'saved') {
+        try {
+          input.onSaved?.(rec);
+        } catch (e) {
+          ctx.logger.warn(`dsh-mem: 轮次已保存，索引更新失败，重建时恢复：${String(e)}`);
+        }
       }
     } catch (e) {
       ctx.logger.warn(`dsh-mem: 原始轮次采集失败: ${e instanceof Error ? e.message : String(e)}`);

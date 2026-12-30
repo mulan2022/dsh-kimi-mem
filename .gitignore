@@ -1,9 +1,9 @@
 # 依赖
 node_modules/
 
-# 构建产物 —— 由 `npm run build`（esbuild）生成。
-# package.json 的 main 指向 lib/index.js，所以 clone 之后必须先构建。
-lib/
+# Git 安装直接使用预构建脚本和模板，调试映射仅留在本地。
+lib/*.map
+releases/
 
 # 编辑器 / 系统
 .DS_Store

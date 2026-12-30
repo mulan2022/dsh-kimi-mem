@@ -22,7 +22,7 @@
  */
 import type { DatabaseSync } from 'node:sqlite';
 
-import { listSessions, listTurns, type SessionRow, type TurnRow } from './index-db.js';
+import { listSessions, listTurns, recentChats, type SessionRow, type TurnRow } from './index-db.js';
 import { tokenize } from './search.js';
 
 /** 一场里用户两句话之间的分隔符（用户给的形态）。 */
@@ -75,19 +75,9 @@ export interface CutResult {
 export const DEFAULT_HEAD = 60;
 export const DEFAULT_TAIL = 40;
 
-/**
- * 一场默认保留的头/尾**句数**：**头 12 / 尾 0**。
- *
- * Kimi 那边是"整场只留 12 句，剩下的全没了" —— 用户 09-15 调研回来确认，
- * **这正是它能保留 40 场的原因**（否则一场 100 轮根本放不下）。
- * 差别在于：它砍掉就没了，我们砍掉的部分**有补丁能补回来**（§5.8 的补丁链路）。
- *
- * 一开始抄成了"头 6 + 尾 6"，用户 2026-09-17 纠正：「整个场截断就保留**前面 12 条**啊，
- * 不是前 6 条后 6 条」。**尾 0 是刻意的**：聊天里"开头"是起因，"结尾"往往只是寒暄，
- * 而最近的场本来就整场完整带上（只有老场才会被截），老场的结尾价值最低。
- */
-export const DEFAULT_HEAD_TURNS = 12;
-export const DEFAULT_TAIL_TURNS = 0;
+/** 默认接续上一场最后 12 句，早先的原话仍可按需查阅。 */
+export const DEFAULT_HEAD_TURNS = 0;
+export const DEFAULT_TAIL_TURNS = 12;
 
 /**
  * 掐中段时头尾的**比例**（头 60% / 尾 40%）。
@@ -154,7 +144,7 @@ export interface CutOptions {
   tailTurns: number;
 }
 
-/** 默认裁剪参数：单条 60+40 字，整场头 12 + 尾 0 句。 */
+/** 默认裁剪参数：单条 60+40 字，整场最后 12 句。 */
 export const DEFAULT_CUT: CutOptions = {
   head: DEFAULT_HEAD,
   tail: DEFAULT_TAIL,
@@ -180,9 +170,7 @@ export const RCC_LONG_TURN_CHARS = 600;
  * 取一场的用户发言（逐字，`||||` 分隔）。**只用 `userText`** —— §5.8 的硬约束。
  *
  * **两层裁剪**：
- *  1. 整场：只留**头** `headTurns` 句（默认 **12**，`tailTurns` 默认 **0** —— 用户
- *     2026-09-17 明确「整场截断就保留**前面 12 条**啊，不是前 6 条后 6 条」），
- *     中间插一个 `[TL;DR]`；
+ *  1. 整场：留开头 headTurns 句与末尾 tailTurns 句，省略处放一个 `[TL;DR]`；
  *  2. 每条留下的发言：再按 `head`/`tail` 字掐中段。
  *
  * 为什么整场只留开头、而**单条**发言仍两头都留：老场的开头是起因，最值钱；而单条发言
@@ -251,9 +239,6 @@ export interface RccBuildOptions {
    *
    * 为什么要剔：RCC 的语义是"**别的**对话里我说过什么"。当前会话的话就在本轮上下文里，
    * 再当历史端上来等于自我继承 —— 白吃预算，还会让模型把刚说过的话当成"过去的事"逐条处理。
-   * **真踩过（2026-10-30 用户当场发现）**：`rccDone` 是进程内存里的账本，harness 一重启
-   * 就清空，同一场的下一轮会**再注入一次** RCC，而那时本场的 turn 早已落盘建索引 → 自己进自己。
-   *
    * **剔除必须在"取最近 N 场"之前** —— 否则剔完只剩 N-1 场，等于白丢一场历史。
    */
   excludeSessions?: readonly string[];
@@ -270,6 +255,14 @@ export interface RccBuildResult {
   /** 因为"内容被另一场完全包含"而折叠掉的重复场（见 `foldContained`）。 */
   folded: string[];
   chars: number;
+  scope: RccScope;
+}
+
+/** 随 recall 消息落盘。补丁只查这份快照裁过的轮次。 */
+export interface RccScope {
+  covered: readonly string[];
+  truncatedThrough: Readonly<Record<string, string>>;
+  cut: Readonly<CutOptions>;
 }
 
 /** `short` 是不是 `long` 的前缀（按用户发言逐条比）。 */
@@ -321,27 +314,24 @@ export function foldContained<T>(
 /**
  * 拼一份 RCC。
  *
- * **纯函数**：只读库，不写状态。哪些场进了、哪些被裁，都由返回值告诉调用方去回写
- * （`sessions.in_rcc` / `rcc_truncated`）—— 回写是调用方的事，这样这里能单测。
+ * 只读索引。正文和对应的覆盖范围由调用方随会话消息保存。
  *
  * 没有任何场时返回 null（不产生空消息）。
  */
 export function buildRcc(db: DatabaseSync, opts: RccBuildOptions): RccBuildResult | null {
-  const all = listSessions(db);
+  const all = recentChats(db);
   // 先剔掉"当前的自己"，**再**取最近 N 场 —— 顺序反了会白丢一场历史。
   const excluded = new Set(opts.excludeSessions ?? []);
   const pool = excluded.size > 0 ? all.filter((row) => !excluded.has(row.session)) : all;
   const recent = opts.sessions > 0 ? pool.slice(-opts.sessions) : pool;
   if (recent.length === 0) return null;
 
+  const cutOptions = {
+    head: opts.head, tail: opts.tail, headTurns: opts.headTurns, tailTurns: opts.tailTurns,
+  };
   const rendered = recent.map((row) => {
-    const turns = listTurns(db, { session: row.session });
-    const cut = sessionUserText(turns, {
-      head: opts.head,
-      tail: opts.tail,
-      headTurns: opts.headTurns,
-      tailTurns: opts.tailTurns,
-    });
+    const turns = listTurns(db, { session: row.session }).filter((t) => t.space === 'chat');
+    const cut = sessionUserText(turns, cutOptions);
     // 折叠判据用的是**未裁的原话序列**（裁剪后的文本会因参数变化而不同，不适合当身份）
     const lines = turns.map((t) => t.userText.trim()).filter((t) => t !== '');
     return { row, turns, lines, body: cut.text, truncated: cut.truncated };
@@ -369,19 +359,31 @@ export function buildRcc(db: DatabaseSync, opts: RccBuildOptions): RccBuildResul
 
   const text = kept
     .map((r, i) => {
-      const title = sessionTitle(r.row, r.turns);
-      const stamp = sessionStamp(r.row.startedAt);
+      // 末尾窗口已经省略开头时，不再把被省略的第一句当作标题塞回来。
+      const omitFirst = opts.headTurns === 0 && opts.tailTurns > 0 && r.lines.length > opts.tailTurns;
+      const title = sessionTitle(r.row, omitFirst ? [] : r.turns);
+      const stamp = sessionStamp(Date.parse(r.turns.at(-1)?.at ?? ''));
       return `${i + 1}. ${stamp}${title === '' ? '' : ` ${title}`}\n${r.body}`;
     })
     .join('\n\n');
 
+  const covered = kept.map((r) => r.row.session);
+  const truncated = kept.filter((r) => r.truncated);
   return {
     text,
-    covered: kept.map((r) => r.row.session),
-    truncated: kept.filter((r) => r.truncated).map((r) => r.row.session),
+    covered,
+    truncated: truncated.map((r) => r.row.session),
     dropped,
     folded: foldedRes.folded,
     chars: text.length,
+    scope: {
+      covered,
+      truncatedThrough: Object.fromEntries(truncated.flatMap(({ row, turns }) => {
+        const last = turns.at(-1);
+        return last ? [[row.session, last.at]] : [];
+      })),
+      cut: cutOptions,
+    },
   };
 }
 
@@ -517,6 +519,8 @@ export interface PatchOptions {
    * 还会把真正被砍掉的命中挤出名额。
    */
   cut: CutOptions;
+  /** 宿主传入本会话的快照；缺省只供兼容旧的索引查询调用。 */
+  scope?: RccScope;
 }
 
 /**
@@ -560,18 +564,23 @@ export function patchCandidates(
   query: string,
   opts: PatchOptions,
 ): RccPatch[] {
-  const covered = listSessions(db, { inRccOnly: true });
-  const cutIds = new Set(covered.filter((s) => s.rccTruncated).map((s) => s.session));
+  if (opts.k <= 0) return [];
+  const scope = opts.scope;
+  const covered = listSessions(db, scope ? {} : { inRccOnly: true });
+  const cutIds = new Set(scope ? Object.keys(scope.truncatedThrough) :
+    covered.filter((s) => s.rccTruncated).map((s) => s.session));
   if (cutIds.size === 0) return [];
 
-  const turns = listTurns(db).filter((t) => cutIds.has(t.session) && t.userText.trim() !== '');
+  const turns = [...cutIds].flatMap((session) => listTurns(db, { session }).filter((turn) =>
+    turn.space === 'chat' && turn.userText.trim() !== '' && (!scope || turn.at <= scope.truncatedThrough[session]),
+  )).sort((a, b) => a.at.localeCompare(b.at));
   if (turns.length === 0) return [];
 
   // 闸门 ①：整句话都是泛词（"记忆"这种）→ 这一轮不补，连榜都不必排
   const distinctive = distinctiveTokens(query, turns);
   if (distinctive.length === 0) return [];
 
-  const order = new Map(covered.map((s, i) => [s.session, i + 1]));
+  const order = new Map((scope?.covered ?? covered.map((s) => s.session)).map((id, i) => [id, i + 1]));
   const rows = new Map(covered.map((s) => [s.session, s]));
   const bySession = new Map<string, TurnRow[]>();
   for (const t of turns) {
@@ -592,7 +601,7 @@ export function patchCandidates(
     // 闸门 ①c：转贴体（提示词、代码、日志）不补 —— 补的是"那一句"，不是一篇文档
     if (line.length > PATCH_MAX_TURN_CHARS) continue;
     // 闸门 ②：只补"被砍掉的原话" —— 看得见的那部分已经完整在上下文里了
-    if (isVisibleInRcc(bySession.get(sid) ?? [], hit.turn, opts.cut)) continue;
+    if (isVisibleInRcc(bySession.get(sid) ?? [], hit.turn, scope?.cut ?? opts.cut)) continue;
     const key = `${sid}#${hit.turn.turn}`;
     if (seenTurns.has(key)) continue;
     seenTurns.add(key);

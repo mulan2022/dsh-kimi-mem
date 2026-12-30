@@ -26,12 +26,13 @@ import { findProjectRootOrNull, identityPath, normalizeWorkspacePath, projectKey
 export type WorkspaceKind = 'chat' | 'project';
 
 /**
- * 「聊天模式」agent preset 的 id（= `.agent-presets/` 下的目录名，**不是显示名**）。
+ * 插件「记忆聊天」使用自己的 preset id。旧聊天和新版内置聊天也按聊天空间处理。
  *
  * 用户选了这个 preset 就是**明确声明**"这是聊天" —— 比从 cwd 猜准得多。
  * preset 是用户声明的意图，压过登记表与仓库标记（见 README「聊天 / 项目两套记忆空间」）。
  */
-export const CHAT_PRESET_ID = 'chat';
+export const CHAT_PRESET_ID = 'kimi-chat';
+export const isChatPreset = (id?: string | null): boolean => id === CHAT_PRESET_ID || id === 'chat';
 export type DefaultPolicy = 'ask' | 'chat' | 'project';
 
 export interface WorkspaceRegistry {
@@ -226,7 +227,7 @@ export function resolveWorkspace(
   // ★ preset 优先于一切（§4.2.7）：选 preset 是**用户声明的意图**，
   // 而登记表/仓库标记是"这个目录属于谁"的**环境事实** —— 两者不冲突时意图该赢。
   // 读不到 preset 时传 null（老客户端、投影未就绪），原样走下面那套。
-  if (agentPreset === CHAT_PRESET_ID) {
+  if (isChatPreset(agentPreset)) {
     return {
       kind: 'chat',
       source: 'preset',

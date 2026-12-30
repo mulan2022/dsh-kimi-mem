@@ -104,7 +104,7 @@ try {
   assert.deepEqual(snapshot(target), installed);
   // HTTP import requires explicit browser header and valid body.
   const routes = [];
-  const dispose = mem.registerVaultRoutes({ logger: { info() {}, warn() {} }, get: () => ({ register: r => { routes.push(r); return () => {}; } }) }, {}, {
+  const dispose = mem.registerVaultRoutes({ logger: { info() {}, warn() {} }, get: n => n === 'connection' ? { requestRejection() {} } : { register: r => { routes.push(r); return () => {}; } } }, {}, {
     importKimi: path => ({ target: path }),
   });
   const route = routes.find(r => r.path === '/dsh-mem/import-kimi');

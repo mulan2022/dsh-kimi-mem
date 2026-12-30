@@ -15,5 +15,6 @@ export const TOOL_ENTITY = 'mem_entity';
 export const TOOL_OBSERVE = 'mem_observe';
 export const TOOL_DIFF = 'mem_diff';
 export const TOOL_SEARCH = 'mem_search';
+export const TOOL_FETCH = 'mem_fetch';
 export const TOOL_SPACE = 'mem_space';
 export const TOOL_DREAM = 'mem_dream';

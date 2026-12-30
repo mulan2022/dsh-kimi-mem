@@ -2,7 +2,7 @@
  * 从 DSH 官方会话日志取原文（设计文档 §5.9）。
  *
  * **归档不在我们这儿。** 完整原文（含工具结果）在
- * `<dsh home>/sessions/<工作区>/<会话>/session.v3.jsonl.zstd`，由 DSH 保证只增不减
+ * `<dsh home>/sessions/<工作区>/<会话>/session.v4.jsonl.zstd`，由 DSH 保证只增不减
  * （`dsh-session` 是 append-only；持久化层明写「Nothing deletes session files」）。
  * 我们只存两样：`raw/turns/`（在线采集，自己的稳定格式）与 `turns` 表（派生索引）。
  * 所以需要一个**按 `(session, turn)` 回到日志取原文**的入口 —— 就是本文件。
@@ -11,8 +11,7 @@
  *  - §5.8 RCC 补丁链路第 4 步「取该场全部 user_text」；
  *  - §5.5 「锚点重访」（拿锚点重建当时的上下文）。
  *
- * **★ 日志是多帧 zstd**：每个事件块一帧，而 `zstdDecompressSync` **只解第一帧** ——
- * 实测 18399 bytes 的日志只解出 200 字符。所以必须逐帧解，见 `decodeZstdFrames`。
+ * 多帧 zstd 的读取行为随 Node 版本变化，见 decodeZstdFrames。
  */
 import { existsSync, mkdirSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
@@ -31,8 +30,9 @@ import {
 /** zstd 帧的 magic number（`0x28 0xB5 0x2F 0xFD`）。 */
 const ZSTD_MAGIC = Buffer.from([0x28, 0xb5, 0x2f, 0xfd]);
 
-/** 官方日志的文件名，按优先级。当前代际是 v3；旧的没迁移过的才是前者。 */
-const LOG_FILES = ['session.v3.jsonl.zstd', 'session.jsonl.zstd'] as const;
+/** 同一场存在多代日志时只读最新的已支持版本。兼容压缩或明文存储。 */
+const LOG_FILES = ['session.v4', 'session.v3', 'session']
+  .flatMap(base => [`${base}.jsonl.zstd`, `${base}.jsonl`]);
 
 /** 日志里一行事件（只声明我们读的字段，别的原样留着）。 */
 interface LogEvent {
@@ -49,6 +49,7 @@ interface LogEvent {
   version?: number;
   createdAt?: number;
   agentPreset?: string;
+  origin?: string;
   /** `> 0` = 子代理会话（dream 派出去的）。实测确实在**顶层**。 */
   delegationDepth?: number;
   data?: {
@@ -67,24 +68,26 @@ interface LogEvent {
 /**
  * 解一个**多帧** zstd 文件。
  *
- * DSH 的会话日志按事件块分帧写，而 Node 的 `zstdDecompressSync` 只解**第一帧**
- * —— 直接用它只会拿到开头一小段（实测 18399 bytes → 200 字符），而且**不报错**。
- * 所以这里扫 magic、从每个偏移各解一次再拼接；假 magic 会解失败，跳过即可。
+ * Node 24.19 每次只消费第一帧，24.22.3 一次能消费多帧。
+ * 每次只交给解码器一帧，避免重复拼接后续帧，也能保留尚在写入的日志的完整前缀。
  *
  * 文件没压缩（没有 magic）时按纯文本返回，免得调用方还要判断。
  */
 export function decodeZstdFrames(buf: Buffer): string {
   const first = buf.indexOf(ZSTD_MAGIC);
   if (first < 0) return buf.toString('utf8');
-  const parts: string[] = [];
-  for (let at = first; at >= 0; at = buf.indexOf(ZSTD_MAGIC, at + 4)) {
+  const parts: Buffer[] = [];
+  let at = first;
+  while (at >= 0) {
+    const next = buf.indexOf(ZSTD_MAGIC, at + ZSTD_MAGIC.length);
     try {
-      parts.push(zstdDecompressSync(buf.subarray(at)).toString('utf8'));
+      parts.push(zstdDecompressSync(buf.subarray(at, next < 0 ? buf.length : next)));
     } catch {
-      /* 假 magic，或末尾被截断的帧 */
+      /* 损坏或仍在写入的帧 */
     }
+    at = next;
   }
-  return parts.join('');
+  return Buffer.concat(parts).toString('utf8');
 }
 
 /** 一个官方会话日志。 */
@@ -156,6 +159,15 @@ export function listSessionLogs(home: string): SessionLog[] {
         if (!existsSync(path)) continue;
         const events = readSessionEvents(path);
         const head = events.find((e) => e.type === 'session');
+        if (!head) continue;
+        // DSH 允许在第一轮开始前改选模式，最终选择保存在事件中。
+        let agentPreset = head.agentPreset;
+        for (const event of events) {
+          if (event.type === 'turn/start') break;
+          if (event.type === 'agent-preset/selected' && typeof event.data?.agentPreset === 'string') {
+            agentPreset = event.data.agentPreset;
+          }
+        }
         let size = 0;
         try {
           size = statSync(path).size;
@@ -167,7 +179,7 @@ export function listSessionLogs(home: string): SessionLog[] {
           path,
           size,
           cwd: typeof head?.cwd === 'string' ? head.cwd : null,
-          ...(head?.agentPreset ? { agentPreset: head.agentPreset } : {}),
+          ...(agentPreset ? { agentPreset } : {}),
           createdAt:
             typeof head?.createdAt === 'number'
               ? head.createdAt
@@ -175,7 +187,7 @@ export function listSessionLogs(home: string): SessionLog[] {
                 ? head.time
                 : null,
           delegationDepth:
-            typeof head?.delegationDepth === 'number'
+            head.origin === 'subagent' ? 1 : typeof head?.delegationDepth === 'number'
               ? head.delegationDepth
               : typeof head?.data?.delegationDepth === 'number'
                 ? head.data.delegationDepth

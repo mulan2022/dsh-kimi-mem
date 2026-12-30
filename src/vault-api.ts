@@ -81,7 +81,7 @@ export interface ResolvedMemConfig {
   timeline: boolean;
   /** `mem_diff` 单次返回的字符预算。 */
   diffMaxChars: number;
-  /** RCC（聊天原文召回，§5.8）：把最近若干场里用户的全部发言带上，**只注入聊天空间**。 */
+  /** RCC（聊天原文召回，§5.8）：按窗口截取最近若干场用户发言，只注入聊天空间。 */
   rcc: boolean;
   /** RCC 覆盖多少场（计数单位是**场**，不是消息）。 */
   rccSessions: number;
@@ -89,9 +89,9 @@ export interface ResolvedMemConfig {
   rccHeadChars: number;
   /** 单条用户发言保留的**尾** N 字（超出掐中段）。 */
   rccTailChars: number;
-  /** 一整场保留的**头** N 句（超出部分换成 `[TL;DR]` 标记；默认 12）。 */
+  /** 一整场保留的头 N 句。未自定义窗口时为 0。 */
   rccHeadTurns: number;
-  /** 一整场保留的**尾** N 句（默认 0：整场只留开头那 12 句）。 */
+  /** 一整场保留的尾 N 句。未自定义窗口时为 12。 */
   rccTailTurns: number;
   /** RCC 整块的字符预算；超出从最旧的场开始丢（安全网）。 */
   rccMaxChars: number;

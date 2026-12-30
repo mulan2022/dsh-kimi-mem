@@ -1,4 +1,4 @@
-# dsh-mem bundle patch：把插件本身、以及随包的「聊天模式」装进 profile 的层栈。
+# dsh-mem bundle patch：把插件本身、以及随包的「记忆聊天」装进 profile 的层栈。
 #
 # 总开关默认值遵循设计文档 §9「默认关闭」——但 P1 阶段为了能在 DSH 里
 # 看到记忆空间，装配基线先给 true。v1.0 发布时改回 false。
@@ -11,26 +11,15 @@
       config:
         enabled: true
 
-    # ── 聊天模式（agent preset）────────────────────────────────────────────
-    # 聊天空间是靠**会话的 preset 身份**认的（见 workspaces.ts：preset id `chat`
-    # 直接判成聊天空间），所以「聊天模式」不是一个装饰，是这个插件的功能件。
-    #
-    # 2026-10 那版 DSH（0.2.0-rc.2）起，`~/.dsh/.agent-presets/<id>/` 目录**不再被读**
-    # —— preset 改成了「bundle 补丁里的一行 @deepseek-ai/dsh-agent-preset 声明」。
-    # 依据（装在 DSH 里）：
-    #   node_modules/@deepseek-ai/dsh-agent-preset/skills/editing-cordis-compositions/SKILL.md
-    #   「Migrate a legacy preset: Nothing reads that directory any more.」
-    # 所以聊天模式跟着本插件一起装：装完 dsh-mem、重启，模式菜单里就有「聊天模式」，
-    # 用户不用再去手建目录（旧 README 那段 `cp presets/chat/* ~/.dsh/.agent-presets/chat/`
-    # 已经失效，presets/ 目录也删了）。
-    - id: preset-chat
+    # 新版 Web 自带 chat 且限制其工具。插件使用独立 ID，保留内置模式的工具边界。
+    - id: preset-kimi-chat
       name: '@deepseek-ai/dsh-agent-preset'
       config:
-        id: chat
-        name: 聊天模式
-        description: 聊天用：记忆空间 + 技能目录 + shell 与文件读写（随手丢个文件过来也能看）。
+        id: kimi-chat
+        name: 记忆聊天
+        description: 跨对话记忆、原话查阅、技能、终端与文件读写。
         order: 5
-        plugins:
+        plugins: &memoryPlugins
           - id: persona
             name: '@deepseek-ai/dsh-persona'
             config:
@@ -79,3 +68,20 @@
           #   tool-todo · command-goal · present · tool-web · ask-user
           # 每一样都在烧提示词与上下文；聊天用不上。
           # 想加哪个，照 @deepseek-ai/dsh-web-app/presets/standard.patch.yml 抄那一行。
+
+    # 0.2 没有内置 chat，旧会话恢复时仍要按原 ID 挂载。未知宿主不启用别名。
+    - id: preset-kimi-chat-legacy
+      name: '@deepseek-ai/dsh-agent-preset'
+      disabled: !!js |
+        (() => {
+          try {
+            const load = process.getBuiltinModule('node:module').createRequire(process.argv[1])
+            const patches = load('@deepseek-ai/dsh-web-app/package.json').dsh.bundle.patch
+            return !Array.isArray(patches) || patches.includes('./presets/chat.patch.yml')
+          } catch { return true }
+        })()
+      config:
+        id: chat
+        name: 记忆聊天（旧会话）
+        order: 6
+        plugins: *memoryPlugins

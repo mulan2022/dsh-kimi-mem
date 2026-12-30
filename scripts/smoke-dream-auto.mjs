@@ -24,17 +24,27 @@ const ctx = { logger, effect(fn) { effects.push(fn()); },
   on(event, fn) { const list = events.get(event) || []; list.push(fn); events.set(event,list); return () => list.splice(list.indexOf(fn),1); },
   systemPrompt: { section() { return () => {}; } }, tools: { register(t) { tools.set(t.name,t); return () => tools.delete(t.name); } },
   get(name) {
-    if (name === 'subagents') return { async start(_provider, req) {
+    if (name === 'subagents') {
+      const start = async (_provider, req) => {
       const prompt = req.prompt.map(part => part.text ?? '').join('');
       const session = prompt.match(/会话 id：`([^`]+)`/)?.[1];
       calls.push(req.label); requests.push({ ...req, prompt });
       const text = req.label === 'dream:merge' ? { health: { ok: mergeHealthy } } : {
         space: req.label.includes(':chat:') ? 'chat' : 'project', session, project: req.label.includes(':project:') ? prompt.match(/项目名：`([^`]+)`/)?.[1] : null,
         observations: ['task-a','task-b'].includes(session) ? [{text:`pattern-${session}`,anchor:1,kind:'pattern',confidence:'high'}] : [], digest: 'test digest' };
-      return { result: Promise.resolve({ output: [{type:'text',text:JSON.stringify(text)}] }), async dispose() {} };
-    } };
+      return { result: Promise.resolve({ stopReason: 'completed', output: [{type:'text',text:JSON.stringify(text)}] }), async dispose() {} };
+      };
+      return process.argv.includes('--activation') ? {
+        startActivation(req) {
+          assert.equal(req.delivery, 'caller');
+          assert.equal(req.provider, 'spawn');
+          return start(req.provider, req);
+        },
+      } : { start };
+    }
     if (name === 'agents') return { roots: () => [], get: () => undefined, async create(options) {
-      await options.setup({get: () => ({async mount(_scope, id) { assert.equal(id,'chat'); }})});
+      assert.equal(options.meta.agentPreset, 'kimi-chat');
+      await options.setup({get: () => ({async mount(_scope, id) { assert.equal(id, options.meta.agentPreset); }})});
       owned.push(options); return { agent: { session: { header: { id: options.sessionId, origin: options.meta.origin } } }, async dispose() { disposed++; } };
     } };
     if (name === 'agentDefaultModel') return { currentSelection: () => ({provider:'test',model:'test'}) };

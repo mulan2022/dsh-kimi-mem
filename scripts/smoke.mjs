@@ -142,9 +142,11 @@ if (vaultMod) {
 
 console.log('\n=== 8. 宿主数据面路由（桩 webServer）===');
 const registered = [];
+const authenticated = { requestRejection() {} };
+let connection = authenticated;
 const routeCtx = {
   logger: { info: () => {}, warn: () => {} },
-  get: (n) => (n === 'webServer' ? { register: (r) => { registered.push(r); return () => {}; } } : undefined),
+  get: (n) => (n === 'webServer' ? { register: (r) => { registered.push(r); return () => {}; } } : n === 'connection' ? connection : undefined),
 };
 const { registerVaultRoutes, resolveSpaceDir } = mod;
 const disposeRoutes = registerVaultRoutes(routeCtx, mod.createVaultApi(
@@ -157,7 +159,7 @@ check('注册了 8 条路由', registered.length === 8, registered.map((r) => r.
 check('路由前缀为 /dsh-mem', registered.every((r) => r.path.startsWith('/dsh-mem/')));
 
 /** 触发一次 handler 并收集响应。 */
-function call(path, query = '', method = 'GET') {
+function call(path, query = '', method = 'GET', peer) {
   return new Promise((resolve) => {
     const route = registered.find((r) => r.path === path);
     if (!route) return resolve({ status: 0, body: null });
@@ -167,10 +169,29 @@ function call(path, query = '', method = 'GET') {
       setHeader(k, v) { this.headers[k] = v; },
       end(b) { resolve({ status: this.statusCode, body: b ? JSON.parse(b) : null, headers: this.headers }); },
     };
-    route.handler({ method, url: path + query }, res);
+    route.handler({ method, url: path + query }, res, peer);
   });
 }
 
+for (const [service, expected] of [
+  [undefined, 503], [{ requestRejection() { throw new Error('unavailable'); } }, 503],
+  [{ requestRejection: () => 401 }, 401], [{ requestRejection: () => 403 }, 403],
+]) {
+  connection = service;
+  for (const { path } of registered) {
+    const result = await call(path, '', /dream|import-kimi/.test(path) ? 'POST' : 'GET');
+    check(`${path} 宿主未授权时拒绝访问 ${expected}`, result.status === expected && result.body?.ok === false);
+  }
+}
+connection = undefined;
+check('所有记忆路由都要求宿主认证', registered.every(r => r.auth === 'required'));
+for (const { path } of registered) {
+  const guest = await call(path, '', 'GET', { principal: { kind: 'guest' } });
+  check(`${path} 拒绝访客读取所有者记忆`, guest.status === 403);
+}
+check('新版宿主已认证所有者可使用记忆页面',
+  (await call('/dsh-mem/overview', '', 'GET', { principal: { kind: 'owner' } })).status === 200);
+connection = authenticated;
 const ov = await call('/dsh-mem/overview');
 check('overview → 200', ov.status === 200, `status=${ov.status}`);
 check('overview 含 memRoot', typeof ov.body?.memRoot === 'string');
@@ -212,7 +233,7 @@ console.log('\n=== 8a. dream 控制面路由（会话右键菜单那两项）===
   };
   const dctx = {
     logger: { info: () => {}, warn: () => {} },
-    get: (n) => (n === 'webServer' ? { register: (r) => { dp.push(r); return () => {}; } } : undefined),
+    get: (n) => (n === 'webServer' ? { register: (r) => { dp.push(r); return () => {}; } } : n === 'connection' ? authenticated : undefined),
   };
   const disposeD = registerVaultRoutes(
     dctx,
@@ -582,15 +603,33 @@ const rccCtx = {
   },
 };
 const FAKE_RCC = '1. 2026-09-20 攀岩\n上次说到哪儿了\n\n2. 2026-09-18 机票\n机票多少钱';
+const firstScope = {
+  covered: ['first-source'],
+  truncatedThrough: { 'first-source': '2026-09-20T12:00:00.000Z' },
+  cut: { head: 60, tail: 40, headTurns: 12, tailTurns: 0 },
+};
+let nextRcc = { text: FAKE_RCC, scope: firstScope };
+let builds = 0;
+const patchScopes = [];
 inj.resetInjectionState();
 inj.installInjection(rccCtx, {
   sharedVaultDir: join(HOME, '.dsh-mem', 'shared'),
   maxChars: 2000,
-  rcc: { build: () => FAKE_RCC, patch: () => [] },
+  rcc: {
+    build: () => { builds++; return nextRcc; },
+    patch: (_session, text, scope) => {
+      patchScopes.push(scope);
+      return text === '再查这段' ? [{ key: 'first-source#2', label: '旧资料', text: '旧原话' }] : [];
+    },
+  },
 });
 const rccPre = rccListeners['agent/pre-step'][0];
-const rccRun = (text, sid) =>
-  rccPre({ agent: { session: { header: { id: sid } } } }, async () => ({
+const rccRun = (text, sid, visible = [], logged = visible, parentSession) =>
+  rccPre({ agent: { session: {
+    header: { id: sid, parentSession },
+    deriveMessages: () => visible,
+    ownEvents: () => logged.map((data) => ({ type: 'user/message', data })),
+  } } }, async () => ({
     kind: 'enter',
     messages: [{ source: { kind: 'user' }, content: [{ type: 'text', text }] }],
   }));
@@ -615,6 +654,96 @@ check('框里解释 [TL;DR] 的含义', textOfMsg(recallMsg).includes('中段被
 check('框里说明 |||| 是场内的分隔符', textOfMsg(recallMsg).includes('||||'));
 check('RCC 正文没被框挤掉', textOfMsg(recallMsg).includes('机票多少钱'));
 check('RCC 仍排在用户消息之前', rc1.messages[rc1.messages.length - 1].source?.kind === 'user');
+const savedA = JSON.parse(JSON.stringify(rc1.messages));
+nextRcc = { text: '只在后来会话出现的新 RCC', scope: { ...firstScope, covered: ['new-source'] } };
+const rc2 = await rccRun('新会话', 'rcc-B');
+check('新会话可使用更新后的 RCC', textOfMsg(rc2.messages.find((m) => m.source?.form === 'recall')).includes(nextRcc.text));
+inj.resetInjectionState();
+const resumed = await rccRun('再查这段', 'rcc-A', savedA);
+check('重启后已在上下文中的 RCC 不再注入', !resumed.messages.some((m) => m.source?.form === 'recall') && builds === 2);
+check('旧会话补丁仍使用原 RCC 范围', patchScopes.at(-1)?.covered[0] === 'first-source');
+const committed = [...savedA, ...JSON.parse(JSON.stringify(resumed.messages))];
+inj.resetInjectionState();
+const repeated = await rccRun('再查这段', 'rcc-A', committed);
+check('已提交的补丁重启后保持去重', !repeated.messages.some((m) => m.source?.rccPatchKey));
+const surviving = committed.filter((m) => m.source?.form !== 'recall');
+const compacted = await rccRun('继续聊', 'rcc-A', surviving, committed);
+const restored = compacted.messages.find((m) => m.source?.form === 'recall');
+check('压缩裁掉的 RCC 从持久日志原样恢复', textOfMsg(restored) === textOfMsg(recallMsg) &&
+  JSON.stringify(restored?.source?.rccScope) === JSON.stringify(firstScope) && builds === 2);
+const oldUser = [{ source: { kind: 'user' }, content: [{ type: 'text', text: '老会话原话' }] }];
+const legacy = await rccRun('继续', 'legacy-A', oldUser);
+check('无快照的存量会话不补建 RCC', !legacy.messages.some((m) => m.source?.form === 'recall') && builds === 2);
+const fork = await rccRun('分支继续', 'rcc-fork', savedA, [], 'rcc-A');
+check('分支沿用继承的 RCC', !fork.messages.some((m) => m.source?.form === 'recall') && builds === 2);
+const oldRecalls = [...savedA, {
+  source: { kind: 'plugin', plugin: 'dsh-mem', form: 'recall' },
+  content: [{ type: 'text', text: '旧版重复注入的 RCC' }],
+}];
+const oldPrefix = JSON.stringify(oldRecalls);
+const legacyMulti = await rccRun('继续聊', 'rcc-legacy-multi', oldRecalls);
+check('多个旧 RCC 留在现有前缀，不另行注入', JSON.stringify(oldRecalls) === oldPrefix &&
+  !legacyMulti.messages.some((m) => m.source?.form === 'recall') && builds === 2);
+
+const { Context } = await import('@deepseek-ai/cordis');
+const { createUserMessage } = await import('@deepseek-ai/dsh-llm');
+const { Session, SessionId } = await import('./host-session.mjs');
+const jsonl = await import('@deepseek-ai/dsh-session-persistence-jsonl');
+const host = new Context();
+const storage = host.plugin(jsonl, { root: join(HOME, 'rcc-host-sessions'), compression: 'none' });
+try {
+  await storage.await();
+  const persistence = host.get('sessionPersistence');
+  rccCtx.get = (name) => host.get(name);
+  const parent = Session.create(SessionId('rcc-host-parent'));
+  const inherited = savedA.map((data) => parent.append('user/message', createUserMessage(data), { surfaceOp: 'append' }));
+  const childId = SessionId('rcc-host-child');
+  const child = Session.create(childId, inherited, {
+    ...parent.header, id: childId, isSeeded: true, parentSession: parent.id,
+  }, inherited.length);
+  const enter = (session, text) => rccPre({ agent: { session } }, async () => ({
+    kind: 'enter',
+    messages: [createUserMessage({ source: { kind: 'user' }, content: [{ type: 'text', text }] })],
+  }));
+  const activeChild = await enter(child, '分支继续');
+  check('宿主 Session 沿用分支继承的 RCC', !activeChild.messages.some((m) => m.source?.form === 'recall'));
+  child.append('user/message', createUserMessage({
+    source: { kind: 'user' }, content: [{ type: 'text', text: '压缩摘要' }],
+  }), {
+    surfaceOp: { op: 'replace', startSeq: inherited[0].seq, endSeq: inherited.at(-1).seq },
+    sourceEventSeqs: inherited.map(({ seq }) => seq),
+  });
+  const writer = await persistence.create(child.header, { inheritedEventCount: inherited.length });
+  try {
+    await writer.append([...inherited, ...child.ownEvents()]);
+    await writer.flush();
+    const { events, eventState } = await writer.read();
+    const reopened = Session.fromRestore(childId, events, writer.header, writer.inheritedEventCount, eventState);
+    const afterCompaction = await enter(reopened, '再查这段');
+    const inheritedRecall = afterCompaction.messages.find((m) => m.source?.form === 'recall');
+    check('真实 JSONL 恢复被分支压缩裁掉的 RCC 快照与范围',
+      !reopened.ownEvents().some((e) => e.type === 'user/message' && e.data.source?.form === 'recall') &&
+      !reopened.deriveMessages().some((m) => m.source?.form === 'recall') &&
+      textOfMsg(inheritedRecall) === textOfMsg(recallMsg) &&
+      JSON.stringify(inheritedRecall?.source?.rccScope) === JSON.stringify(firstScope) &&
+      patchScopes.at(-1)?.covered[0] === 'first-source' && builds === 2);
+    for (const data of afterCompaction.messages) reopened.append('user/message', data, { surfaceOp: 'append' });
+    await writer.append(reopened.ownEvents().filter(({ seq }) => seq >= events.length));
+    await writer.flush();
+    const restored = await writer.read();
+    const restarted = Session.fromRestore(childId, restored.events, writer.header, writer.inheritedEventCount, restored.eventState);
+    inj.resetInjectionState();
+    const afterRestart = await enter(restarted, '再查这段');
+    check('真实 JSONL 重启后保留 RCC 和补丁且不重复注入',
+      restarted.deriveMessages().some((m) => textOfMsg(m) === textOfMsg(recallMsg)) &&
+      restarted.deriveMessages().some((m) => m.source?.rccPatchKey === 'first-source#2') &&
+      !afterRestart.messages.some((m) => m.source?.form === 'recall' || m.source?.rccPatchKey) && builds === 2);
+  } finally {
+    await writer.close();
+  }
+} finally {
+  await storage.dispose();
+}
 
 const fakePatch = inj.renderPatch('1 · 2026-09-18 机票 · 第 3 轮', '机票多少钱来着');
 check('补丁标题改成「历史原文补全」', fakePatch.startsWith('### 历史原文补全'), fakePatch.split('\n')[0]);
@@ -1828,8 +1957,7 @@ check(
 
 
 console.log('\n=== 12. 官方日志取原文 + 历史回填（§5.9）===');
-// 关键前提：DSH 日志是【多帧 zstd】——每个事件一帧。zstdDecompressSync 只解第一帧，
-// 而且**不报错**。所以先把这个陷阱本身断言出来，再验逐帧解。
+// DSH 日志为多帧 zstd，不同 Node 版本每次消费的帧数不同。
 const zlib = await import('node:zlib');
 const hist = join(HOME, 'hist-home');
 fsm.mkdirSync(join(hist, 'sessions', '--D-x--', 'DIR-NAME-NOT-ID'), { recursive: true });
@@ -1851,9 +1979,9 @@ fsm.writeFileSync(
   Buffer.concat(histEvents.map((e) => zlib.zstdCompressSync(Buffer.from(histLine(e), 'utf8')))),
 );
 const histBuf = fsm.readFileSync(histLogPath);
-const oneFrame = zlib.zstdDecompressSync(histBuf).toString().split('\n').filter(Boolean).length;
-check('★ 一次解压只拿到 1 条事件（多帧 zstd 的坑，实测过）', oneFrame === 1, `${oneFrame} 条`);
 const histDecoded = mod.decodeZstdFrames(histBuf);
+check('多帧日志不重不漏，事件内容与顺序不变', histDecoded === histEvents.map(histLine).join(''));
+check('仍在写入的末帧不影响前面完整事件', mod.decodeZstdFrames(histBuf.subarray(0, -3)) === histEvents.slice(0, -1).map(histLine).join(''));
 check(
   '★ 逐帧解拿到全部事件',
   histDecoded.split('\n').filter(Boolean).length === histEvents.length,
@@ -1999,11 +2127,11 @@ check(
 );
 
 // ---- 第二层：整场截断（Kimi 那边"只保留 12 句"的那一层）----
-// 用户 2026-09-17 拍板：「整场截断就保留**前面 12 条**啊，不是前 6 条后 6 条」。
+// 默认取末尾 12 句，旧用户可以继续指定开头 12 句。
 const manyTurns = Array.from({ length: 20 }, (_, i) => ({ userText: `第${i + 1}句` }));
 const cut20 = mod.sessionUserText(manyTurns, mod.DEFAULT_CUT);
 check(
-  '★ 整场截断：20 句只留【前面 12 句】，中间插一句显式标记',
+  '★ 整场截断：20 句只留最后 12 句，开头插入省略标记',
   cut20.droppedTurns === 8 && cut20.text.includes(mod.RCC_TRUNCATED),
   `dropped=${cut20.droppedTurns}`,
 );
@@ -2012,11 +2140,11 @@ check(
   cut20.text.split(`\n${mod.RCC_SEP}\n`).includes(mod.RCC_TRUNCATED) && !cut20.text.includes('省略'),
 );
 check(
-  '留下的是第 1..12 句，第 13 句往后全砍（不是前 6 后 6）',
+  '保留第 9..20 句，顺序不变',
   (() => {
     const segs = cut20.text.split(`\n${mod.RCC_SEP}\n`);
     const kept = segs.filter((l) => l !== mod.RCC_TRUNCATED);
-    return kept.length === 12 && kept[0] === '第1句' && kept[11] === '第12句' && segs[12] === mod.RCC_TRUNCATED;
+    return kept.length === 12 && kept[0] === '第9句' && kept[11] === '第20句' && segs[0] === mod.RCC_TRUNCATED;
   })(),
   cut20.text.split(`\n${mod.RCC_SEP}\n`).length + ' 段',
 );
@@ -2025,7 +2153,7 @@ check(
   '句数没超上限（正好 12 句）时不动',
   mod.sessionUserText(manyTurns.slice(0, 12), mod.DEFAULT_CUT).droppedTurns === 0,
 );
-// 尾 N 句仍然**可配**：默认 0，但配上了就照"头 + 尾"留（老行为还在，只是不再是默认）。
+// 兼容自定义头尾句数。
 check(
   '尾 N 句配上时两头都留（头 6 + 尾 6 仍然可用）',
   (() => {
@@ -2101,7 +2229,7 @@ fsm.writeFileSync(
 );
 mod.rebuildTurns(rccDb, rccH); // 第四场要进索引才能被选中
 
-const rccCut = { ...mod.DEFAULT_CUT };
+const rccCut = { ...mod.DEFAULT_CUT, headTurns: 12, tailTurns: 0 };
 
 // ---- 拼 RCC ----
 const rccBuilt = mod.buildRcc(rccDb, { sessions: 4, ...rccCut, maxChars: 100000 });
@@ -2151,6 +2279,20 @@ mod.setRccState(rccDb, rccBuilt.covered, { inRcc: true });
 mod.setRccState(rccDb, rccBuilt.truncated, { truncated: true });
 const rccCand = mod.patchCandidates(rccDb, '机票价格', { k: 2, maxChars: 1000, cut: rccCut });
 check('命中【且被裁过】的那一轮成为补丁候选', rccCand.length === 1 && rccCand[0].key === 'rcc-s3#1', JSON.stringify(rccCand.map((c) => c.key)));
+mod.setRccState(rccDb, rccBuilt.covered, { inRcc: false, truncated: false });
+mod.setRccState(rccDb, ['rcc-s4'], { inRcc: true, truncated: true });
+const scopedPatch = (query) => mod.patchCandidates(rccDb, query, {
+  k: 2, maxChars: 1000, cut: { ...rccCut, head: 999, tail: 999 }, scope: rccBuilt.scope,
+});
+check('其他窗口更新索引标记后旧窗口仍从原覆盖范围补原话', scopedPatch('机票价格')[0]?.key === 'rcc-s3#1');
+const lateAt = '2026-10-01T00:00:00.000Z';
+rccDb.prepare(`INSERT INTO turns (session, at, turn, space, user_text, ai_compact)
+  VALUES ('rcc-s3', ?, 99, 'chat', ?, '')`).run(lateAt, `菠萝钥匙后来新增 ${rccPad}`);
+check('快照之后才新增的原话不会进入旧窗口的补丁', scopedPatch('菠萝钥匙').length === 0);
+rccDb.prepare('DELETE FROM turns WHERE session = ? AND at = ?').run('rcc-s3', lateAt);
+mod.setRccState(rccDb, ['rcc-s4'], { inRcc: false, truncated: false });
+mod.setRccState(rccDb, rccBuilt.covered, { inRcc: true });
+mod.setRccState(rccDb, rccBuilt.truncated, { truncated: true });
 check(
   '★ 补丁补的是【那一轮】的完整原话（正文里一个裁断标记都没有）',
   rccCand[0].text.includes('结尾标记') &&

@@ -29,9 +29,9 @@ import type { DatabaseSync } from 'node:sqlite';
 
 import { EntityIndex } from './entities.js';
 import { importKimiVault } from './import-kimi.js';
-import { closeIndex, listEntries, listSessions, openIndex, rebuildTurns, rebuildVault, setRccState } from './index-db.js';
+import { closeIndex, ensureSession, listEntries, openIndex, rebuildTurns, rebuildVault, turnWriter } from './index-db.js';
 import { backfillRawTurns, listSessionLogs } from './history.js';
-import { buildRcc, patchCandidates } from './rcc.js';
+import { buildRcc, DEFAULT_HEAD_TURNS, DEFAULT_TAIL_TURNS, patchCandidates } from './rcc.js';
 import { installInjection, type InjectionLayer } from './inject.js';
 import {
   indexDbPath,
@@ -48,6 +48,7 @@ import { listProjectBriefs, mentionedProjects, renderPointers } from './projects
 import { installAutoWrite } from './reflect.js';
 import { registerVaultRoutes } from './routes.js';
 import { searchEntries, type SearchHit } from './search.js';
+import { isSubagentSession, sessionCwdOf, sessionIdOf } from './session.js';
 import { installTimeline } from './timeline.js';
 import { installTurnCapture } from './turns.js';
 import { runDream } from './dream-run.js';
@@ -67,7 +68,7 @@ import {
   type ResolvedMemConfig,
 } from './vault-api.js';
 import { installDream, parseClock } from './dream.js';
-import { resolveWorkspace, wasAsked, markAsked, ensureRegistryFile, readRegistry } from './workspaces.js';
+import { CHAT_PRESET_ID, resolveWorkspace, wasAsked, markAsked, ensureRegistryFile, readRegistry } from './workspaces.js';
 
 export const name = 'dsh-mem';
 export { importKimiVault, inspectKimiVault } from './import-kimi.js';
@@ -147,10 +148,9 @@ export const Config = z.object({
   rccHeadChars: z.number().min(0).default(60),
   /** 单条用户发言保留的**尾** N 字（超出掐中段）。 */
   rccTailChars: z.number().min(0).default(40),
-  /** 一整场保留的**头** N 句（超出部分换成 `[TL;DR]` 标记；默认 12）。 */
-  rccHeadTurns: z.number().min(0).default(12),
-  /** 一整场保留的**尾** N 句（默认 **0**：整场只留开头那 12 句，见 `rccHeadTurns`）。 */
-  rccTailTurns: z.number().min(0).default(0),
+  // 保留“未填写”状态，让 resolveConfig 能识别只配了其中一项的旧配置。
+  rccHeadTurns: z.number().min(0),
+  rccTailTurns: z.number().min(0),
   /** RCC 整块的字符预算；超出从最旧的场开始丢（安全网，正常不该触发）。 */
   rccMaxChars: z.number().min(0).default(40000),
   /**
@@ -172,6 +172,7 @@ export const Config = z.object({
  */
 export function resolveConfig(raw: unknown): ResolvedMemConfig {
   const o = (raw && typeof raw === 'object' ? raw : {}) as Record<string, unknown>;
+  const customWindow = [o.rccHeadTurns, o.rccTailTurns].some((n) => nonNeg(n, -1) >= 0);
   const markers = Array.isArray(o.projectRootMarkers)
     ? o.projectRootMarkers.filter((m): m is string => typeof m === 'string' && m.length > 0)
     : [];
@@ -211,8 +212,8 @@ export function resolveConfig(raw: unknown): ResolvedMemConfig {
     rccSessions: nonNeg(o.rccSessions, 40),
     rccHeadChars: nonNeg(o.rccHeadChars, 60),
     rccTailChars: nonNeg(o.rccTailChars, 40),
-    rccHeadTurns: nonNeg(o.rccHeadTurns, 12),
-    rccTailTurns: nonNeg(o.rccTailTurns, 0),
+    rccHeadTurns: customWindow ? Math.floor(nonNeg(o.rccHeadTurns, 12)) : DEFAULT_HEAD_TURNS,
+    rccTailTurns: customWindow ? Math.floor(nonNeg(o.rccTailTurns, 0)) : DEFAULT_TAIL_TURNS,
     rccMaxChars: nonNeg(o.rccMaxChars, 40000),
     rccPatchK: nonNeg(o.rccPatchK, 1),
     rccPatchChars: nonNeg(o.rccPatchChars, 4000),
@@ -281,6 +282,7 @@ export {
   DEFAULT_DIFF_MAX_CHARS,
   TOOL_DIFF,
   TOOL_ENTITY,
+  TOOL_FETCH,
   TOOL_FORGET,
   TOOL_OBSERVE,
   TOOL_REMEMBER,
@@ -486,6 +488,7 @@ export {
   type CutOptions,
   type RccBuildResult,
   type RccPatch,
+  type RccScope,
 } from './rcc.js';
 export {
   EntityIndex,
@@ -582,7 +585,7 @@ export async function apply(ctx: Context, rawConfig: unknown): Promise<void> {
     // 历史回填（§5.9）：`raw/turns/` 只覆盖插件在线期间的会话，把官方日志里
     // 没采过的补进来 —— 否则"最近 40 场"名不副实（实测 5/28）。
     // 日志只增不减 → 账本记字节数，没变过的会话直接跳过，不必每次解压几十 MB。
-    const backfill = backfillRawTurns(home, resolved.projectRootMarkers);
+    const backfill = resolved.captureTurns ? backfillRawTurns(home, resolved.projectRootMarkers) : null;
     // 消息原文（§5.8 索引三层的第二层）：同样是派生索引，从 raw/turns/*.jsonl 重建。
     const turnsBuilt = rebuildTurns(db, home);
 
@@ -593,7 +596,7 @@ export async function apply(ctx: Context, rawConfig: unknown): Promise<void> {
       `dsh-mem: vault 就绪 ${root} | 常驻记忆+全局 ${shared.indexed} / 聊天记忆 ${chat.indexed} / ` +
         `项目记忆 ${projectEntries} 条 | 索引共 ${overview.indexEntries} 条 | ` +
         `原文轮次 ${turnsBuilt.indexed} 条 | ` +
-        `历史回填 扫 ${backfill.scanned} / 跳过 ${backfill.skipped} / 补 ${backfill.added} 轮 | ` +
+        (backfill ? `历史回填 扫 ${backfill.scanned} / 跳过 ${backfill.skipped} / 补 ${backfill.added} 轮 | ` : '历史回填已关闭 | ') +
         `项目 ${overview.projects.length} 个`,
     );
 
@@ -668,18 +671,23 @@ export async function apply(ctx: Context, rawConfig: unknown): Promise<void> {
      * `ctx.get` 每次重新解析，晚就绪的下一轮自然就拿到了。
      */
     const presetOf = (agent: unknown): string | null => {
+      const session = (agent as { session?: { header?: { agentPreset?: unknown } } } | null)?.session;
+      if (!session) return null;
       try {
+        const presets = ctx.get?.('agentPresets') as { presetForSession?(session: unknown): unknown } | undefined;
+        const current = presets?.presetForSession?.(session);
+        if (typeof current === 'string' && current) return current;
+        // 0.2.x 的宿主通过投影服务提供会话模式。
         const projections = (ctx as unknown as { get?: (n: string) => unknown }).get?.(
           'sessionProjections',
         ) as { stateOf?: (session: unknown, key: string) => unknown } | undefined;
-        if (typeof projections?.stateOf !== 'function') return null;
-        const session = (agent as { session?: unknown } | null | undefined)?.session;
-        if (session === undefined || session === null) return null;
-        const id = projections.stateOf(session, 'agentPreset');
-        return typeof id === 'string' && id.length > 0 ? id : null;
+        const id = projections?.stateOf?.(session, 'agentPreset');
+        if (typeof id === 'string' && id) return id;
       } catch {
-        return null; // 投影服务抽风不该拖垮记忆
+        // 服务尚未挂载时，仍可识别已有会话的初始模式。
       }
+      const initial = session.header?.agentPreset;
+      return typeof initial === 'string' && initial ? initial : null;
     };
 
     const observeResolver = (
@@ -804,14 +812,14 @@ export async function apply(ctx: Context, rawConfig: unknown): Promise<void> {
     // 比本插件晚就绪 —— 只拿一次就会拿到 undefined、于是工具根本不注册（实测踩过）。
     // 这个坑路由那边早就踩过（`webServer` 同样是可选服务，那里是每秒重试 20 次），
     // **这次是把那条经验补搬到 subagents 上**。
+    interface DreamRequest { label: string; prompt: unknown[]; parent: unknown; signal: AbortSignal }
+    interface DreamActivation {
+      result: Promise<{ output: Array<{ type?: string; text?: string }>; stopReason?: string }>;
+      dispose(): Promise<void>;
+    }
     interface SubagentService {
-      start(
-        name: string,
-        req: { label?: string; prompt: unknown[]; parent: unknown; signal: AbortSignal },
-      ): Promise<{
-        result: Promise<{ output: Array<{ type?: string; text?: string }> }>;
-        dispose(): Promise<void>;
-      }>;
+      start?(name: string, req: DreamRequest): Promise<DreamActivation>;
+      startActivation?(req: DreamRequest & { provider: string; delivery: 'caller' }): Promise<DreamActivation>;
     }
 
     let dreamTimer: ReturnType<typeof setTimeout> | null = null;
@@ -843,14 +851,22 @@ export async function apply(ctx: Context, rawConfig: unknown): Promise<void> {
         setSkip: (sid: string, skip: boolean) => setDreamSkip(home, sid, skip),
         perform: async (sessionIds: string[], parent: unknown) => {
           const spawn = async ({ label, prompt }: { label: string; prompt: string }): Promise<string> => {
-            const run = await subagents.start('spawn', {
+            const request = {
               label,
               prompt: [{ type: 'text', text: prompt }],
               parent,
               signal: dreamAbort.signal,
-            });
+            };
+            // 0.4 的 caller 只把结果交还整理器，避免把整理输出投递给正在聊天的模型。
+            const run = subagents.startActivation
+              ? await subagents.startActivation({ ...request, provider: 'spawn', delivery: 'caller' })
+              : await subagents.start?.('spawn', request);
+            if (!run) throw new Error('当前 DSH 未提供支持的子代理启动接口');
             try {
               const res = await run.result;
+              if (res.stopReason !== undefined && res.stopReason !== 'completed') {
+                throw new Error(`整理未完成（${res.stopReason}）`);
+              }
               return res.output
                 .filter((b) => b.type === 'text' && typeof b.text === 'string')
                 .map((b) => b.text ?? '')
@@ -947,13 +963,13 @@ export async function apply(ctx: Context, rawConfig: unknown): Promise<void> {
             if (!agents?.create || !model?.currentSelection) throw new Error('后台整理等待 agents / 默认模型服务就绪');
             owned = await agents.create({
               sessionId: `dsh-mem-dream-${randomUUID()}`,
-              meta: { origin: 'subagent', cwd: home, parentSession: ids[0], agentPreset: 'chat' },
+              meta: { origin: 'subagent', cwd: home, parentSession: ids[0], agentPreset: CHAT_PRESET_ID },
               agentOptions: model.currentSelection(),
               signal: dreamAbort.signal,
               setup: async scope => {
                 const presets = scope.get('agentPresets') as { mount(scope: unknown, id: string): Promise<unknown> } | undefined;
                 if (!presets?.mount) throw new Error('后台整理等待聊天 preset 服务就绪');
-                await presets.mount(scope, 'chat');
+                await presets.mount(scope, CHAT_PRESET_ID);
               },
             });
             parent = owned.agent;
@@ -1023,6 +1039,11 @@ export async function apply(ctx: Context, rawConfig: unknown): Promise<void> {
         timelineResolver,
         diffMaxChars: resolved.diffMaxChars,
         search,
+        chatIndex: (agent) => {
+          if (!sessionIdOf(agent) || isSubagentSession(agent)) return null;
+          const r = resolveWorkspace(home, sessionCwdOf(agent), resolved.projectRootMarkers, presetOf(agent));
+          return r.kind === 'chat' ? db : null;
+        },
         workspaces: {
           home,
           markers: resolved.projectRootMarkers,
@@ -1031,7 +1052,7 @@ export async function apply(ctx: Context, rawConfig: unknown): Promise<void> {
       },
     );
     ctx.logger.info(
-      'dsh-mem: 工具已注册（mem_remember / mem_forget / mem_observe / mem_diff / mem_search / mem_space / mem_entity）',
+      'dsh-mem: 工具已注册（mem_remember / mem_forget / mem_observe / mem_diff / mem_search / mem_fetch / mem_space / mem_entity）',
     );
 
     // 5) 注入：静态手册（system prompt，文本恒定）+ 动态记忆（pre-step，插在用户消息前）
@@ -1047,15 +1068,13 @@ export async function apply(ctx: Context, rawConfig: unknown): Promise<void> {
         resolveLayers,
         resolveNotice,
         resolvePointers,
-        // RCC（§5.8）：**拼装与状态回写放这里**（只有宿主才知道 DB 与空间判定），
-        // 去重账本放注入层（那是会话状态）。两个钩子都自己判空间 ——
-        // 不是聊天空间就返回空，注入层不需要知道"哪些 preset 算聊天"。
+        // 只为聊天空间拼 RCC，正文和补丁范围随注入消息进入 DSH 会话日志。
         rcc: resolved.rcc
           ? {
-              build: (s: { id: string; cwd: string | null; agentPreset: string | null }) => {
+              applies: (s) =>
+                resolveWorkspace(home, s.cwd, resolved.projectRootMarkers, s.agentPreset).kind === 'chat',
+              build: (s) => {
                 if (db === null) return null;
-                const kind = resolveWorkspace(home, s.cwd, resolved.projectRootMarkers, s.agentPreset).kind;
-                if (kind !== 'chat') return null;
                 const built = buildRcc(db, {
                   sessions: resolved.rccSessions,
                   head: resolved.rccHeadChars,
@@ -1068,16 +1087,6 @@ export async function apply(ctx: Context, rawConfig: unknown): Promise<void> {
                   excludeSessions: [s.id],
                 });
                 if (built === null) return null;
-                // 回写「哪些场进了 RCC」「其中哪些被裁过」—— 补丁链路每轮查它，
-                // **不能每轮重算**（按 token 裁不保证重放一致）。
-                // 先整体复位再置位：否则"上次裁过、这次没裁"的场会一直挂着旧状态。
-                setRccState(
-                  db,
-                  listSessions(db).map((x) => x.session),
-                  { inRcc: false, truncated: false },
-                );
-                setRccState(db, built.covered, { inRcc: true });
-                setRccState(db, built.truncated, { truncated: true });
                 if (built.folded.length > 0) {
                   // 手滑点出来的分叉会话：界面上删了，日志还在磁盘上（DSH 不删会话文件），
                   // 所以只能由这里折叠掉 —— 否则同一段历史会在 RCC 里出现好几遍。
@@ -1085,23 +1094,15 @@ export async function apply(ctx: Context, rawConfig: unknown): Promise<void> {
                     `dsh-mem: RCC 折叠了 ${built.folded.length} 个重复分支（内容被别的场包含）`,
                   );
                 }
-                return built.text;
+                return built;
               },
-              patch: (s: { cwd: string | null; agentPreset: string | null }, userText: string) => {
+              patch: (_s, userText, scope) => {
                 if (db === null) return [];
-                const kind = resolveWorkspace(home, s.cwd, resolved.projectRootMarkers, s.agentPreset).kind;
-                if (kind !== 'chat') return [];
                 return patchCandidates(db, userText, {
                   k: resolved.rccPatchK,
                   maxChars: resolved.rccPatchChars,
-                  // 判据是「原话**在被砍掉的对话里面**」——所以要把 RCC 的裁剪参数传下去，
-                  // 让"这一轮到底有没有被砍掉"能算出来（光知道"这场被裁过"不够）。
-                  cut: {
-                    head: resolved.rccHeadChars,
-                    tail: resolved.rccTailChars,
-                    headTurns: resolved.rccHeadTurns,
-                    tailTurns: resolved.rccTailTurns,
-                  },
+                  scope,
+                  cut: scope.cut,
                 });
               },
             }
@@ -1121,9 +1122,15 @@ export async function apply(ctx: Context, rawConfig: unknown): Promise<void> {
     // 6.5) 原始轮次采集：把每轮的对话原文追加进 `raw/turns/<session>.jsonl`。
     //      **没有 LLM 调用、没有 steer** —— 只是把素材存下来给 dream 读。
     //      这是"对话中不碰记忆"能成立的前提：判断推迟到晚上，但素材不能丢。
+    const writeTurn = turnWriter(db);
     disposeTurns = installTurnCapture(
       ctx as unknown as Parameters<typeof installTurnCapture>[0],
       { enabled: resolved.captureTurns, home, presetOf,
+        onSaved: (record) => {
+          if (!db) return;
+          writeTurn(record);
+          ensureSession(db, record.session, Date.parse(record.at));
+        },
         resolveSpace: (cwd, preset) => resolveWorkspace(home, cwd, resolved.projectRootMarkers, preset).kind },
     );
 

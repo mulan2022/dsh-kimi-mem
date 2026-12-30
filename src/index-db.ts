@@ -7,7 +7,7 @@
 import { DatabaseSync } from 'node:sqlite';
 import { mkdirSync, statSync } from 'node:fs';
 import { dirname, basename } from 'node:path';
-import { dedupeTurns, readTurnFile, turnFiles } from './turns.js';
+import { dedupeTurns, readTurnFile, turnFiles, type TurnRecord } from './turns.js';
 import { readVaultFile, resolveInsideVault, walkMarkdown } from './vault.js';
 
 export interface IndexedEntry {
@@ -429,6 +429,28 @@ function toSessionRow(r: RawSessionRow): SessionRow {
   };
 }
 
+// 在线采集与启动重建共用写入逻辑，保留已有的归属与压缩状态。
+export function turnWriter(db: DatabaseSync): (rec: TurnRecord) => void {
+  const upsert = db.prepare(`
+    INSERT INTO turns (session, at, turn, cwd, space, project, user_text, ai_compact, tools, covered_by)
+    VALUES (?, ?, ?, ?, ?, NULL, ?, ?, ?, NULL)
+    ON CONFLICT(session, at) DO UPDATE SET
+      turn       = excluded.turn,
+      cwd        = excluded.cwd,
+      space      = excluded.space,
+      user_text  = excluded.user_text,
+      ai_compact = excluded.ai_compact,
+      tools      = excluded.tools
+  `);
+  return (rec) => {
+    upsert.run(
+      rec.session, rec.at, typeof rec.turn === 'number' ? rec.turn : null,
+      rec.cwd ?? null, rec.space, rec.user ?? '', rec.assistant ?? '',
+      JSON.stringify(Array.isArray(rec.tools) ? rec.tools : []),
+    );
+  };
+}
+
 /**
  * 从 `raw/turns/*.jsonl` 重建 `turns`。
  *
@@ -451,18 +473,7 @@ export function rebuildTurns(
     existing.add(`${r.session}\u0000${r.at}`);
   }
 
-  const upsert = db.prepare(`
-    INSERT INTO turns (session, at, turn, cwd, space, project, user_text, ai_compact, tools, covered_by)
-    VALUES (?, ?, ?, ?, ?, NULL, ?, ?, ?, NULL)
-    ON CONFLICT(session, at) DO UPDATE SET
-      turn       = excluded.turn,
-      cwd        = excluded.cwd,
-      space      = excluded.space,
-      user_text  = excluded.user_text,
-      ai_compact = excluded.ai_compact,
-      tools      = excluded.tools
-  `);
-
+  const write = turnWriter(db);
   let indexed = 0;
   const firstSeen = new Map<string, number>();
   for (const abs of files) {
@@ -473,16 +484,7 @@ export function rebuildTurns(
       const key = `${rec.session}\u0000${rec.at}`;
       if (kept.has(key)) continue;
       kept.add(key);
-      upsert.run(
-        rec.session,
-        rec.at,
-        typeof rec.turn === 'number' ? rec.turn : null,
-        rec.cwd ?? null,
-        rec.space,
-        rec.user ?? '',
-        rec.assistant ?? '',
-        JSON.stringify(Array.isArray(rec.tools) ? rec.tools : []),
-      );
+      write(rec);
       indexed++;
       const ms = Date.parse(rec.at);
       if (Number.isFinite(ms)) {
@@ -569,6 +571,16 @@ export function listSessions(
   if (filter.inRccOnly === true) out = out.filter((s) => s.inRcc);
   if (filter.recent !== undefined && filter.recent >= 0) out = out.slice(-filter.recent);
   return out;
+}
+
+/** 先按聊天轮次筛选，再按最近一次发言排序。旧窗口今天续聊也能进入最近 N 场。 */
+export function recentChats(db: DatabaseSync): SessionRow[] {
+  const rows = db.prepare(`
+    SELECT s.* FROM sessions s JOIN turns t ON s.session_id = t.session
+    WHERE t.space = 'chat' AND trim(t.user_text) <> ''
+    GROUP BY s.session_id ORDER BY max(t.at), s.session_id
+  `).all() as unknown as RawSessionRow[];
+  return rows.map(toSessionRow);
 }
 
 /** 读出 RCC 覆盖的那些场，**按时间正序**（RCC 是"最近 40 场"的滚动窗口）。 */

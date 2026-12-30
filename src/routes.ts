@@ -4,8 +4,8 @@
  * 机制（照搬参考实现验证过的做法）：
  *  - `ctx.get('webServer')` 是**可选服务**，可能晚于本插件就绪（fiber 并发启动竞态，
  *    实测 3080 重启后 apply 时 webServer 尚未注册）；所以要**重试**，不能假设它已在。
- *  - 注册形状：`webServer.register({ kind: 'exact', path, handler(req, res) })`，
- *    handler 拿的是 Node 原生 req/res。
+ *  - 新版 webServer 负责认证，并把 peer 交给 handler。旧版只传 req/res，
+ *    由 handler 调用 connection.requestRejection 检查请求。
  *  - 所有响应 `cache-control: no-store`：vault 是用户可手改的文件，缓存会显示陈旧内容。
  */
 import type { Context } from '@deepseek-ai/cordis';
@@ -20,8 +20,9 @@ const PREFIX = '/dsh-mem';
 interface RouteRegistrar {
   register(route: {
     kind: 'exact';
+    auth: 'required';
     path: string;
-    handler: (req: unknown, res: unknown) => void;
+    handler: (req: unknown, res: unknown, peer?: { principal?: { kind?: string } }) => void;
   }): unknown;
 }
 
@@ -328,7 +329,36 @@ export function registerVaultRoutes(
 
     for (const route of routes) {
       try {
-        const d = ws.register({ kind: 'exact', path: route.path, handler: route.handler });
+        const d = ws.register({
+          kind: 'exact',
+          auth: 'required',
+          path: route.path,
+          handler(req, res, peer) {
+            // 0.4 的已认证访客也不能访问所有者的个人记忆。
+            if (peer !== undefined) {
+              if (peer?.principal?.kind !== 'owner') {
+                return writeJson(res, 403, { ok: false, error: '仅 DSH 所有者可访问记忆空间' });
+              }
+              return route.handler(req, res);
+            }
+            // 0.2 的注册器只传入两个参数。服务未就绪时不访问记忆库。
+            try {
+              const connection = ctx.get('connection') as {
+                requestRejection(req: unknown): 401 | 403 | undefined;
+              } | undefined;
+              if (typeof connection?.requestRejection !== 'function') {
+                return writeJson(res, 503, { ok: false, error: 'DSH 连接服务暂不可用' });
+              }
+              const rejected = connection.requestRejection(req);
+              if (rejected !== undefined) {
+                return writeJson(res, rejected === 401 ? 401 : 403, { ok: false, error: 'DSH 拒绝了此请求' });
+              }
+            } catch {
+              return writeJson(res, 503, { ok: false, error: 'DSH 身份验证暂不可用' });
+            }
+            return route.handler(req, res);
+          },
+        });
         if (typeof d === 'function') disposers.push(d as () => void);
       } catch (e) {
         ctx.logger.warn(
